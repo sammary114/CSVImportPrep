@@ -6,7 +6,6 @@ embedded = true
 
 [build]
 automatically_update_urls_on_dev = false
-include_config_on_deploy = true
 
 [webhooks]
 api_version = "2027-01"
@@ -16,7 +15,7 @@ api_version = "2027-01"
   uri = "/webhooks/compliance"
 
 [access_scopes]
-scopes = "write_products,write_files,write_metafield_definitions"
+scopes = "read_products,write_products"
 
 [auth]
 redirect_urls = [

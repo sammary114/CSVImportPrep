@@ -17,6 +17,9 @@ api_version = "2027-01"
 [access_scopes]
 scopes = "read_products,write_products"
 
+[network_access]
+allowed_sources = []
+
 [auth]
 redirect_urls = [
   "https://csvimportprep.shop/auth/callback",

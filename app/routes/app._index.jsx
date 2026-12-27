@@ -4761,6 +4761,7 @@ export default function CsvImportPrepApp() {
                                             as="p"
                                             variant="bodySm"
                                             tone="critical"
+                                            breakWord
                                           >
                                             {e.message}
                                           </Text>
@@ -4768,7 +4769,7 @@ export default function CsvImportPrepApp() {
                                     </BlockStack>
                                   )}
                                   {bulkState.error && (
-                                    <Text as="p" variant="bodySm" tone="critical">
+                                    <Text as="p" variant="bodySm" tone="critical" breakWord>
                                       {bulkState.error}
                                     </Text>
                                   )}

@@ -130,8 +130,8 @@ const I18N = {
     preflightRunning: "Checking store catalog...",
     exportChunksBtn: "Generate 15 MB-Safe CSV Chunks",
     exportErrorsBtn: "Download Issue Report CSV",
-    startBulkBtn: "Direct Bulk Import to Shopify",
-    cancelBulkBtn: "Cancel Bulk Import",
+    startBulkBtn: "Direct Import to Shopify",
+    cancelBulkBtn: "Cancel Import",
     specDefBtn: "Register Storefront Spec Field",
     specDefReady: "Storefront Spec Metafield Ready",
     specDefMissing: "Storefront Spec Metafield Not Registered",
@@ -147,9 +147,9 @@ const I18N = {
     modalFixTitle: "Inline Row Repair",
     modalSaveFix: "Apply Row Fix",
     modalCancel: "Cancel",
-    bulkConfirmTitle: "Start Shopify Bulk Operation Import",
-    bulkConfirmDesc: "Creates or updates products by Handle via Shopify stagedUploadsCreate + bulkOperationRunMutation (productSet). Existing products on matching handles will sync mapped fields, variants, images, and storefront spec attributes.",
-    bulkConfirmBtn: "Confirm & Start Bulk Import",
+    bulkConfirmTitle: "Start Direct Shopify Catalog Import",
+    bulkConfirmDesc: "Creates or updates products by Handle using Bulk Operations (for large catalogs when enabled in Dev Dashboard) or automatic paced GraphQL productSet batches (no Bulk permission required). Existing products on matching handles sync mapped fields, variants, images, and storefront spec attributes.",
+    bulkConfirmBtn: "Confirm & Start Import",
     skipInvalidLabel: "Skip product groups that still have unfixable critical errors",
     excludeInvalidExportLabel: "Exclude rows with remaining critical errors from exported CSVs",
   },
@@ -192,7 +192,7 @@ const I18N = {
     preflightRunning: "正在比对店铺商品库...",
     exportChunksBtn: "按 15MB 边界无损分片导出",
     exportErrorsBtn: "下载完整校验错误报告 CSV",
-    startBulkBtn: "Bulk API 一键直导入 Shopify",
+    startBulkBtn: "一键直导入 Shopify",
     cancelBulkBtn: "取消导入任务",
     specDefBtn: "初始化前台规格表元字段",
     specDefReady: "前台规格元字段已就绪",
@@ -209,9 +209,9 @@ const I18N = {
     modalFixTitle: "单行人工修复",
     modalSaveFix: "应用修复",
     modalCancel: "取消",
-    bulkConfirmTitle: "确认启动 Shopify Bulk 批量导入",
-    bulkConfirmDesc: "通过 stagedUploadsCreate + bulkOperationRunMutation (productSet) 按 Handle 创建或更新商品。匹配 Handle 的现有商品将同步已映射的字段、变体、图片和前台规格表数据。",
-    bulkConfirmBtn: "确认启动 Bulk 导入",
+    bulkConfirmTitle: "确认启动直导入 Shopify",
+    bulkConfirmDesc: "按 Handle 创建或更新商品：大批量优先尝试 Shopify Bulk Operations，若 Dev Dashboard 未启用 Bulk Mutation 权限或小批量导入（≤25 个商品），将自动无缝切换为限速直连 productSet 批量导入，并同步已映射的前台规格表数据。",
+    bulkConfirmBtn: "确认启动直导入",
     skipInvalidLabel: "自动跳过仍存在不可修复严重错误的商品组",
     excludeInvalidExportLabel: "导出 CSV 时剔除仍存在严重错误的行",
   },
@@ -236,6 +236,58 @@ function parseSavedConfig(rawValue) {
     };
   } catch {
     return { ...DEFAULT_CONFIG };
+  }
+}
+
+function extractGraphqlErrorMessage(err) {
+  if (!err) return "Unexpected Shopify API error.";
+  const bodyErrors = err?.body?.errors || err?.response?.body?.errors;
+  if (Array.isArray(bodyErrors) && bodyErrors.length > 0) {
+    return bodyErrors
+      .map((e) => e?.message)
+      .filter(Boolean)
+      .join("; ");
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isBulkAccessDenied(msg) {
+  const lower = String(msg || "").toLowerCase();
+  return (
+    lower.includes("access denied") ||
+    lower.includes("bulkoperationrunmutation") ||
+    lower.includes("not enabled") ||
+    lower.includes("bulk_operation")
+  );
+}
+
+async function recordImportHistory(admin, entry) {
+  try {
+    const cfgRes = await admin.graphql(`
+      #graphql
+      query ReadCurrentCfg {
+        currentAppInstallation {
+          id
+          metafield(namespace: "$app", key: "csv_prep_config") {
+            value
+          }
+        }
+      }
+    `);
+    const cfgJson = await cfgRes.json();
+    const ownerId = cfgJson?.data?.currentAppInstallation?.id;
+    if (!ownerId) return null;
+    const currentCfg = parseSavedConfig(cfgJson?.data?.currentAppInstallation?.metafield?.value);
+    const nextHistory = [
+      entry,
+      ...currentCfg.recentImports.filter((item) => item.id !== entry.id),
+    ].slice(0, 15);
+    const updatedConfig = { ...currentCfg, recentImports: nextHistory };
+    await saveAppConfig(admin, ownerId, updatedConfig);
+    return updatedConfig;
+  } catch (histErr) {
+    console.error("Failed to log import history:", histErr);
+    return null;
   }
 }
 
@@ -639,47 +691,215 @@ export const action = async ({ request }) => {
         }
       `;
 
-      const bulkRes = await admin.graphql(
-        `
-        #graphql
-        mutation StartBulkMutation($mutation: String!, $stagedUploadPath: String!) {
-          bulkOperationRunMutation(mutation: $mutation, stagedUploadPath: $stagedUploadPath) {
-            bulkOperation {
-              id
-              status
-              type
-              url
-            }
-            userErrors {
-              field
-              message
-              code
+      let bulkJson;
+      try {
+        const bulkRes = await admin.graphql(
+          `
+          #graphql
+          mutation StartBulkMutation($mutation: String!, $stagedUploadPath: String!) {
+            bulkOperationRunMutation(mutation: $mutation, stagedUploadPath: $stagedUploadPath) {
+              bulkOperation {
+                id
+                status
+                type
+                url
+              }
+              userErrors {
+                field
+                message
+                code
+              }
             }
           }
+        `,
+          {
+            variables: {
+              mutation: productSetMutation,
+              stagedUploadPath,
+            },
+          }
+        );
+        bulkJson = await bulkRes.json();
+      } catch (bulkCallErr) {
+        const msg = extractGraphqlErrorMessage(bulkCallErr);
+        if (isBulkAccessDenied(msg)) {
+          return {
+            intent,
+            ok: true,
+            fallbackToDirect: true,
+            fallbackReason: msg,
+          };
         }
-      `,
-        {
-          variables: {
-            mutation: productSetMutation,
-            stagedUploadPath,
-          },
-        }
-      );
+        return { intent, ok: false, error: msg };
+      }
 
-      const bulkJson = await bulkRes.json();
+      if (Array.isArray(bulkJson?.errors) && bulkJson.errors.length > 0) {
+        const msg = bulkJson.errors.map((e) => e.message).join("; ");
+        if (isBulkAccessDenied(msg)) {
+          return {
+            intent,
+            ok: true,
+            fallbackToDirect: true,
+            fallbackReason: msg,
+          };
+        }
+        return { intent, ok: false, error: msg };
+      }
+
       const bulkErrors = bulkJson?.data?.bulkOperationRunMutation?.userErrors || [];
       if (bulkErrors.length > 0) {
-        return { intent, ok: false, error: bulkErrors[0].message };
+        const msg = bulkErrors[0].message;
+        if (isBulkAccessDenied(msg) || bulkErrors[0].code === "ACCESS_DENIED") {
+          return {
+            intent,
+            ok: true,
+            fallbackToDirect: true,
+            fallbackReason: msg,
+          };
+        }
+        return { intent, ok: false, error: msg };
       }
 
       return {
         intent,
         ok: true,
+        fallbackToDirect: false,
         bulkOperation: bulkJson?.data?.bulkOperationRunMutation?.bulkOperation || null,
         batchIndex,
         batchCount,
         productCount,
         fileName,
+      };
+    }
+
+    if (intent === "run_direct_product_batch") {
+      const items = JSON.parse(String(formData.get("items") || "[]"));
+      const hasSpecs = formData.get("hasSpecs") === "true";
+      const batchIndex = Number(formData.get("batchIndex") || 0);
+      const batchCount = Number(formData.get("batchCount") || 1);
+      const totalProducts = Number(formData.get("totalProducts") || items.length);
+      const fileName = String(formData.get("fileName") || "catalog.csv");
+      const accSucceeded = Number(formData.get("accSucceeded") || 0);
+      const accFailed = Number(formData.get("accFailed") || 0);
+      const isFinalBatch = formData.get("isFinalBatch") === "true";
+
+      if (hasSpecs) {
+        const defRes = await ensureSpecMetafieldDefinition(admin);
+        if (!defRes.ok) {
+          return { intent, ok: false, error: `Metafield definition setup failed: ${defRes.error}` };
+        }
+      }
+
+      let batchSucceeded = 0;
+      let batchFailed = 0;
+      const batchErrors = [];
+      let minAvailable = 1000;
+      let restoreRate = 50;
+
+      for (const item of items.slice(0, 5)) {
+        const handle = item?.identifier?.handle || item?.input?.handle || "unknown";
+        try {
+          const res = await admin.graphql(
+            `
+            #graphql
+            mutation ProductSetDirect($identifier: ProductSetIdentifiers, $input: ProductSetInput!) {
+              productSet(identifier: $identifier, input: $input) {
+                product {
+                  id
+                  handle
+                  title
+                }
+                userErrors {
+                  field
+                  message
+                }
+              }
+            }
+          `,
+            {
+              variables: {
+                identifier: item.identifier,
+                input: item.input,
+              },
+            }
+          );
+          const json = await res.json();
+          const throttle = json?.extensions?.cost?.throttleStatus;
+          if (throttle) {
+            if (typeof throttle.currentlyAvailable === "number") {
+              minAvailable = Math.min(minAvailable, throttle.currentlyAvailable);
+            }
+            if (typeof throttle.restoreRate === "number" && throttle.restoreRate > 0) {
+              restoreRate = throttle.restoreRate;
+            }
+          }
+
+          if (Array.isArray(json?.errors) && json.errors.length > 0) {
+            batchFailed += 1;
+            if (batchErrors.length < 25) {
+              batchErrors.push({
+                handle,
+                message: `${handle}: ${json.errors.map((e) => e.message).join("; ")}`,
+              });
+            }
+            continue;
+          }
+
+          const uErrs = json?.data?.productSet?.userErrors || [];
+          if (uErrs.length > 0) {
+            batchFailed += 1;
+            if (batchErrors.length < 25) {
+              batchErrors.push({
+                handle,
+                message: `${handle}: ${uErrs.map((e) => e.message).join("; ")}`,
+              });
+            }
+          } else {
+            batchSucceeded += 1;
+          }
+        } catch (itemErr) {
+          batchFailed += 1;
+          if (batchErrors.length < 25) {
+            batchErrors.push({
+              handle,
+              message: `${handle}: ${extractGraphqlErrorMessage(itemErr)}`,
+            });
+          }
+        }
+      }
+
+      const recommendedDelayMs =
+        minAvailable < 250 ? Math.min(3000, Math.ceil(((300 - minAvailable) / restoreRate) * 1000)) : 120;
+
+      const nextAccSucceeded = accSucceeded + batchSucceeded;
+      const nextAccFailed = accFailed + batchFailed;
+      let updatedConfig = null;
+      if (isFinalBatch) {
+        const finalStatus =
+          nextAccSucceeded === 0 && nextAccFailed > 0 ? "FAILED" : "COMPLETED";
+        updatedConfig = await recordImportHistory(admin, {
+          id: `direct-${Date.now()}`,
+          fileName,
+          batchLabel: `Direct (${batchCount} batches)`,
+          status: finalStatus,
+          productCount: totalProducts,
+          objectCount: nextAccSucceeded + nextAccFailed,
+          succeeded: nextAccSucceeded,
+          failed: nextAccFailed,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      return {
+        intent,
+        ok: true,
+        batchIndex,
+        batchCount,
+        batchSucceeded,
+        batchFailed,
+        batchErrors,
+        recommendedDelayMs,
+        updatedConfig,
       };
     }
 
@@ -767,45 +987,17 @@ export const action = async ({ request }) => {
         recordHistory &&
         (op.status === "COMPLETED" || op.status === "FAILED" || op.status === "CANCELED")
       ) {
-        try {
-          const cfgRes = await admin.graphql(`
-            #graphql
-            query ReadCurrentCfg {
-              currentAppInstallation {
-                id
-                metafield(namespace: "$app", key: "csv_prep_config") {
-                  value
-                }
-              }
-            }
-          `);
-          const cfgJson = await cfgRes.json();
-          const ownerId = cfgJson?.data?.currentAppInstallation?.id;
-          if (ownerId) {
-            const currentCfg = parseSavedConfig(
-              cfgJson?.data?.currentAppInstallation?.metafield?.value
-            );
-            const entry = {
-              id: op.id,
-              fileName,
-              batchLabel: `${batchIndex + 1}/${batchCount}`,
-              status: op.status,
-              productCount,
-              objectCount: Number(op.objectCount || 0),
-              succeeded: resultSummary?.succeeded ?? 0,
-              failed: resultSummary?.failed ?? 0,
-              createdAt: new Date().toISOString(),
-            };
-            const nextHistory = [
-              entry,
-              ...currentCfg.recentImports.filter((item) => item.id !== op.id),
-            ].slice(0, 15);
-            updatedConfig = { ...currentCfg, recentImports: nextHistory };
-            await saveAppConfig(admin, ownerId, updatedConfig);
-          }
-        } catch (histErr) {
-          console.error("Failed to log bulk import history:", histErr);
-        }
+        updatedConfig = await recordImportHistory(admin, {
+          id: op.id,
+          fileName,
+          batchLabel: `${batchIndex + 1}/${batchCount}`,
+          status: op.status,
+          productCount,
+          objectCount: Number(op.objectCount || 0),
+          succeeded: resultSummary?.succeeded ?? 0,
+          failed: resultSummary?.failed ?? 0,
+          createdAt: new Date().toISOString(),
+        });
       }
 
       return {
@@ -855,7 +1047,7 @@ export const action = async ({ request }) => {
     return {
       intent,
       ok: false,
-      error: error instanceof Error ? error.message : "Unexpected server error.",
+      error: extractGraphqlErrorMessage(error),
     };
   }
 };
@@ -2665,15 +2857,20 @@ export default function CsvImportPrepApp() {
 
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
   const [skipInvalidBulk, setSkipInvalidBulk] = useState(true);
+  const [importMode, setImportMode] = useState("auto");
   const [bulkState, setBulkState] = useState({
     running: false,
+    mode: "bulk",
     phase: "",
     batches: [],
+    directBatches: [],
     currentBatch: 0,
     operationId: null,
     status: "",
     objectCount: 0,
     rootObjectCount: 0,
+    hasSpecs: false,
+    fallbackNotice: "",
     resultSummary: null,
     error: "",
   });
@@ -2684,6 +2881,8 @@ export default function CsvImportPrepApp() {
   const fallbackEngineRef = useRef(null);
   const lastHandledPreflightRef = useRef(null);
   const lastHandledBulkRef = useRef(null);
+  const directCancelRef = useRef(false);
+  const directTimerRef = useRef(null);
 
   const lang = config.language === "zh" ? "zh" : "en";
   const t = I18N[lang];
@@ -2754,6 +2953,10 @@ export default function CsvImportPrepApp() {
     }
 
     return () => {
+      if (directTimerRef.current) {
+        clearTimeout(directTimerRef.current);
+        directTimerRef.current = null;
+      }
       if (workerRef.current) {
         workerRef.current.terminate();
         workerRef.current = null;
@@ -3097,18 +3300,46 @@ export default function CsvImportPrepApp() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const submitDirectBatch = useCallback(
+    (batchIdx, directBatches, totalProducts, hasSpecsFlag, accSucc, accFail) => {
+      const fd = new FormData();
+      fd.append("intent", "run_direct_product_batch");
+      fd.append("items", JSON.stringify(directBatches[batchIdx] || []));
+      fd.append("hasSpecs", String(batchIdx === 0 && hasSpecsFlag));
+      fd.append("batchIndex", String(batchIdx));
+      fd.append("batchCount", String(directBatches.length));
+      fd.append("totalProducts", String(totalProducts));
+      fd.append("fileName", activeFile?.name || "catalog.csv");
+      fd.append("accSucceeded", String(accSucc));
+      fd.append("accFailed", String(accFail));
+      fd.append("isFinalBatch", String(batchIdx === directBatches.length - 1));
+      bulkFetcher.submit(fd, { method: "post" });
+    },
+    [activeFile, bulkFetcher]
+  );
+
   const startDirectBulkImport = async () => {
     if (!activeFile || !sniffData) return;
     setBulkModalOpen(false);
+    directCancelRef.current = false;
+    if (directTimerRef.current) {
+      clearTimeout(directTimerRef.current);
+      directTimerRef.current = null;
+    }
+
     setBulkState({
       running: true,
+      mode: importMode === "direct" ? "direct" : "bulk",
       phase: "preparing",
       batches: [],
+      directBatches: [],
       currentBatch: 0,
       operationId: null,
       status: "PREPARING",
       objectCount: 0,
       rootObjectCount: 0,
+      hasSpecs: false,
+      fallbackNotice: "",
       resultSummary: null,
       error: "",
     });
@@ -3139,15 +3370,59 @@ export default function CsvImportPrepApp() {
 
       if (prepared.hasSpecs) setHasSpecDef(true);
 
+      const allDirectItems = [];
+      for (const b of prepared.batches) {
+        const lines = b.jsonl.split("\n").filter(Boolean);
+        for (const l of lines) {
+          allDirectItems.push(JSON.parse(l));
+        }
+      }
+      const directBatches = [];
+      for (let i = 0; i < allDirectItems.length; i += 5) {
+        directBatches.push(allDirectItems.slice(i, i + 5));
+      }
+
+      const useDirectNow = importMode === "direct" || prepared.totalProducts <= 25;
+
+      if (useDirectNow) {
+        setBulkState({
+          running: true,
+          mode: "direct",
+          phase: "direct_syncing",
+          batches: prepared.batches,
+          directBatches,
+          currentBatch: 0,
+          operationId: null,
+          status: "RUNNING",
+          objectCount: 0,
+          rootObjectCount: prepared.totalProducts,
+          hasSpecs: prepared.hasSpecs,
+          fallbackNotice: "",
+          resultSummary: {
+            totalLines: prepared.totalProducts,
+            succeeded: 0,
+            failed: 0,
+            sampleErrors: [],
+          },
+          error: "",
+        });
+        submitDirectBatch(0, directBatches, prepared.totalProducts, prepared.hasSpecs, 0, 0);
+        return;
+      }
+
       setBulkState({
         running: true,
+        mode: "bulk",
         phase: "uploading",
         batches: prepared.batches,
+        directBatches,
         currentBatch: 0,
         operationId: null,
         status: "CREATED",
         objectCount: 0,
         rootObjectCount: prepared.totalProducts,
+        hasSpecs: prepared.hasSpecs,
+        fallbackNotice: "",
         resultSummary: null,
         error: "",
       });
@@ -3187,12 +3462,129 @@ export default function CsvImportPrepApp() {
         }));
         return;
       }
+      if (res.fallbackToDirect) {
+        const notice =
+          lang === "zh"
+            ? "未检测到 Dev Dashboard 的 Bulk Mutations 权限，已自动切换为限速直连 productSet 同步。"
+            : "Bulk Mutation access is not enabled in Dev Dashboard — automatically switched to paced direct productSet sync.";
+        setBulkState((prev) => ({
+          ...prev,
+          mode: "direct",
+          phase: "direct_syncing",
+          currentBatch: 0,
+          operationId: null,
+          status: "RUNNING",
+          fallbackNotice: notice,
+          resultSummary: {
+            totalLines: prev.rootObjectCount,
+            succeeded: 0,
+            failed: 0,
+            sampleErrors: [],
+          },
+        }));
+        submitDirectBatch(
+          0,
+          bulkState.directBatches,
+          bulkState.rootObjectCount,
+          bulkState.hasSpecs,
+          0,
+          0
+        );
+        return;
+      }
       setBulkState((prev) => ({
         ...prev,
         phase: "polling",
         operationId: res.bulkOperation?.id || null,
         status: res.bulkOperation?.status || "CREATED",
       }));
+    } else if (res.intent === "run_direct_product_batch") {
+      if (!res.ok) {
+        setBulkState((prev) => ({
+          ...prev,
+          running: false,
+          phase: "done",
+          status: "FAILED",
+          error: res.error || "Direct productSet batch failed.",
+        }));
+        return;
+      }
+
+      if (res.updatedConfig) {
+        setConfig(res.updatedConfig);
+      }
+
+      const prevSucc = bulkState.resultSummary?.succeeded || 0;
+      const prevFail = bulkState.resultSummary?.failed || 0;
+      const prevErrs = bulkState.resultSummary?.sampleErrors || [];
+      const nextSucc = prevSucc + (res.batchSucceeded || 0);
+      const nextFail = prevFail + (res.batchFailed || 0);
+      const nextErrs = [...prevErrs, ...(res.batchErrors || [])].slice(0, 25);
+      const nextIdx = (res.batchIndex ?? bulkState.currentBatch) + 1;
+      const totalBatches = bulkState.directBatches.length;
+
+      if (directCancelRef.current) {
+        setBulkState((prev) => ({
+          ...prev,
+          running: false,
+          phase: "done",
+          status: "CANCELED",
+          objectCount: nextSucc + nextFail,
+          resultSummary: {
+            totalLines: prev.rootObjectCount,
+            succeeded: nextSucc,
+            failed: nextFail,
+            sampleErrors: nextErrs,
+          },
+        }));
+        return;
+      }
+
+      if (nextIdx < totalBatches) {
+        setBulkState((prev) => ({
+          ...prev,
+          currentBatch: nextIdx,
+          objectCount: nextSucc + nextFail,
+          resultSummary: {
+            totalLines: prev.rootObjectCount,
+            succeeded: nextSucc,
+            failed: nextFail,
+            sampleErrors: nextErrs,
+          },
+        }));
+        directTimerRef.current = setTimeout(() => {
+          submitDirectBatch(
+            nextIdx,
+            bulkState.directBatches,
+            bulkState.rootObjectCount,
+            bulkState.hasSpecs,
+            nextSucc,
+            nextFail
+          );
+        }, res.recommendedDelayMs || 120);
+      } else {
+        const finalStatus = nextSucc === 0 && nextFail > 0 ? "FAILED" : "COMPLETED";
+        setBulkState((prev) => ({
+          ...prev,
+          running: false,
+          phase: "done",
+          status: finalStatus,
+          objectCount: nextSucc + nextFail,
+          resultSummary: {
+            totalLines: prev.rootObjectCount,
+            succeeded: nextSucc,
+            failed: nextFail,
+            sampleErrors: nextErrs,
+          },
+        }));
+        if (finalStatus === "COMPLETED") {
+          notifyToast(
+            lang === "zh"
+              ? `商品导入完成：成功 ${nextSucc} 个`
+              : `Import completed: ${nextSucc} product(s) synced`
+          );
+        }
+      }
     } else if (res.intent === "poll_bulk_status") {
       if (!res.ok) {
         setBulkState((prev) => ({
@@ -3240,7 +3632,7 @@ export default function CsvImportPrepApp() {
             resultSummary: res.resultSummary || null,
           }));
           notifyToast(
-            lang === "zh" ? "Shopify Bulk 批量导入已完成！" : "Shopify Bulk Import completed!"
+            lang === "zh" ? "Shopify 批量导入已完成！" : "Shopify catalog import completed!"
           );
         }
       } else if (op.status === "FAILED" || op.status === "CANCELED" || op.status === "EXPIRED") {
@@ -3273,10 +3665,15 @@ export default function CsvImportPrepApp() {
     bulkFetcher.data,
     bulkState.currentBatch,
     bulkState.batches,
+    bulkState.directBatches,
+    bulkState.rootObjectCount,
+    bulkState.hasSpecs,
+    bulkState.resultSummary,
     activeFile,
     lang,
     notifyToast,
     bulkFetcher,
+    submitDirectBatch,
   ]);
 
   useEffect(() => {
@@ -3610,7 +4007,21 @@ export default function CsvImportPrepApp() {
                                 : "Sniffing file..."}
                             </Text>
                           </BlockStack>
-                          <Button onClick={() => setActiveFile(null)} tone="critical" variant="plain">
+                          <Button
+                            onClick={() => {
+                              setActiveFile(null);
+                              setSniffData(null);
+                              setAnalysis(null);
+                              setExportedChunks([]);
+                              setColumnMappings([]);
+                              setRowOverrides({});
+                              setStoreHandlesMap({});
+                              setStoreSkusMap({});
+                              setApplyFixes(false);
+                            }}
+                            tone="critical"
+                            variant="plain"
+                          >
                             {lang === "zh" ? "清除文件" : "Remove"}
                           </Button>
                         </InlineStack>
@@ -4216,13 +4627,13 @@ export default function CsvImportPrepApp() {
                           <BlockStack gap="300">
                             <Text as="h3" variant="headingMd">
                               {lang === "zh"
-                                ? "方式 B：Shopify Bulk API 一键直导入"
-                                : "Option B: Direct Shopify Bulk Import"}
+                                ? "方式 B：直导入 Shopify 店铺"
+                                : "Option B: Direct Import to Shopify"}
                             </Text>
                             <Text as="p" variant="bodySm" tone="subdued">
                               {lang === "zh"
-                                ? "无需手动上传 CSV，通过 stagedUploadsCreate + bulkOperationRunMutation (productSet) 异步写入商品、变体、图片，并将已映射的「商品规格属性」自动写入 $app.spec_matrix 供前台商品页 Block 展示。"
-                                : "Skips manual CSV upload using stagedUploadsCreate + bulkOperationRunMutation (productSet). Syncs products, variants, images, and packs mapped Spec Attributes into $app.spec_matrix for your storefront product block."}
+                                ? "无需手动上传 CSV。自动选用最稳妥引擎（小批量或未启用 Bulk 权限时使用限速 productSet 同步，大批量优先 Bulk API），并写入 $app.spec_matrix 供前台规格表展示。"
+                                : "Skips manual CSV upload. Automatically uses paced GraphQL productSet batches (or Bulk API for large catalogs when enabled), syncing products, variants, images, and $app.spec_matrix storefront specs."}
                             </Text>
 
                             {mappedSpecColumns.length > 0 && (
@@ -4234,6 +4645,32 @@ export default function CsvImportPrepApp() {
                                 </p>
                               </Banner>
                             )}
+
+                            <Select
+                              label={
+                                lang === "zh"
+                                  ? "同步引擎"
+                                  : "Import engine"
+                              }
+                              options={[
+                                {
+                                  label:
+                                    lang === "zh"
+                                      ? "智能自动（大批量 Bulk + 自动降级直连同步）"
+                                      : "Auto (Bulk API + Direct Sync fallback)",
+                                  value: "auto",
+                                },
+                                {
+                                  label:
+                                    lang === "zh"
+                                      ? "限速直连同步（无需 Dev Dashboard Bulk 权限）"
+                                      : "Direct Paced Sync (no Bulk permission needed)",
+                                  value: "direct",
+                                },
+                              ]}
+                              value={importMode}
+                              onChange={setImportMode}
+                            />
 
                             <Select
                               label={
@@ -4257,8 +4694,14 @@ export default function CsvImportPrepApp() {
                               disabled={bulkState.running}
                               onClick={() => setBulkModalOpen(true)}
                             >
-                              {bulkState.running ? "Bulk Import Running..." : t.startBulkBtn}
+                              {bulkState.running ? "Import Running..." : t.startBulkBtn}
                             </Button>
+
+                            {bulkState.fallbackNotice && (
+                              <Banner tone="info">
+                                <p>{bulkState.fallbackNotice}</p>
+                              </Banner>
+                            )}
 
                             {(bulkState.running || bulkState.status) && (
                               <Box
@@ -4269,8 +4712,9 @@ export default function CsvImportPrepApp() {
                                 <BlockStack gap="200">
                                   <InlineStack align="space-between">
                                     <Text as="span" variant="bodySm" fontWeight="semibold">
-                                      Batch {bulkState.currentBatch + 1} /{" "}
-                                      {Math.max(1, bulkState.batches.length)}
+                                      {bulkState.mode === "direct"
+                                        ? `Direct Batch ${bulkState.currentBatch + 1} / ${Math.max(1, bulkState.directBatches.length)}`
+                                        : `Bulk Batch ${bulkState.currentBatch + 1} / ${Math.max(1, bulkState.batches.length)}`}
                                     </Text>
                                     <Badge
                                       tone={
@@ -4284,8 +4728,22 @@ export default function CsvImportPrepApp() {
                                       {bulkState.status}
                                     </Badge>
                                   </InlineStack>
+                                  {bulkState.mode === "direct" && bulkState.rootObjectCount > 0 && (
+                                    <ProgressBar
+                                      progress={Math.min(
+                                        100,
+                                        Math.round(
+                                          (bulkState.objectCount / bulkState.rootObjectCount) * 100
+                                        )
+                                      )}
+                                      size="small"
+                                    />
+                                  )}
                                   <Text as="p" variant="bodySm">
-                                    Processed objects: {bulkState.objectCount.toLocaleString()}
+                                    Processed products: {bulkState.objectCount.toLocaleString()}
+                                    {bulkState.mode === "direct" && bulkState.rootObjectCount > 0
+                                      ? ` / ${bulkState.rootObjectCount.toLocaleString()}`
+                                      : ""}
                                   </Text>
                                   {bulkState.resultSummary && (
                                     <Text as="p" variant="bodySm">
@@ -4314,20 +4772,35 @@ export default function CsvImportPrepApp() {
                                       {bulkState.error}
                                     </Text>
                                   )}
-                                  {bulkState.running && bulkState.operationId && (
-                                    <Button
-                                      tone="critical"
-                                      size="slim"
-                                      onClick={() => {
-                                        const fd = new FormData();
-                                        fd.append("intent", "cancel_bulk_operation");
-                                        fd.append("operationId", bulkState.operationId);
-                                        bulkFetcher.submit(fd, { method: "post" });
-                                      }}
-                                    >
-                                      {t.cancelBulkBtn}
-                                    </Button>
-                                  )}
+                                  {bulkState.running &&
+                                    (bulkState.mode === "direct" || bulkState.operationId) && (
+                                      <Button
+                                        tone="critical"
+                                        size="slim"
+                                        onClick={() => {
+                                          if (bulkState.mode === "direct") {
+                                            directCancelRef.current = true;
+                                            if (directTimerRef.current) {
+                                              clearTimeout(directTimerRef.current);
+                                              directTimerRef.current = null;
+                                            }
+                                            setBulkState((prev) => ({
+                                              ...prev,
+                                              running: false,
+                                              phase: "done",
+                                              status: "CANCELED",
+                                            }));
+                                          } else {
+                                            const fd = new FormData();
+                                            fd.append("intent", "cancel_bulk_operation");
+                                            fd.append("operationId", bulkState.operationId);
+                                            bulkFetcher.submit(fd, { method: "post" });
+                                          }
+                                        }}
+                                      >
+                                        {t.cancelBulkBtn}
+                                      </Button>
+                                    )}
                                 </BlockStack>
                               </Box>
                             )}
